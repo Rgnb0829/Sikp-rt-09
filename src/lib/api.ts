@@ -50,8 +50,11 @@ export async function apiPatch<T>(path: string, body: unknown): Promise<T> {
   return parseEnvelope<T>(res);
 }
 
-export async function apiDelete<T>(path: string): Promise<T> {
-  const res = await authFetch(`/api/v1${path}`, { method: 'DELETE' });
+export async function apiDelete<T>(path: string, body?: unknown): Promise<T> {
+  const res = await authFetch(`/api/v1${path}`, {
+    method: 'DELETE',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
   return parseEnvelope<T>(res);
 }
 

@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Plus, Search } from 'lucide-react';
-import { apiGet, apiPatch, apiPost } from '../lib/api.ts';
+import { Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPatch, apiPost } from '../lib/api.ts';
+import { ConfirmModal } from './ConfirmModal.tsx';
 import { formatDateId } from './StatusText.tsx';
 import type { AppUser, MemberDTO } from '../types/sikp.ts';
 
 export function MembersView({ user }: { user: AppUser }) {
+  const isAdmin = user.role === 'ADMIN';
   const canManage = user.role === 'ADMIN' || user.role === 'SECRETARY';
   const [members, setMembers] = useState<MemberDTO[]>([]);
   const [loading, setLoading] = useState(true);
@@ -19,6 +21,8 @@ export function MembersView({ user }: { user: AppUser }) {
   const [address, setAddress] = useState('');
   const [joinedDate, setJoinedDate] = useState(new Date().toISOString().slice(0, 10));
   const [submitting, setSubmitting] = useState(false);
+  const [editingMember, setEditingMember] = useState<MemberDTO | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<MemberDTO | null>(null);
 
   const loadMembers = async () => {
     setLoading(true);
@@ -74,6 +78,43 @@ export function MembersView({ user }: { user: AppUser }) {
       await loadMembers();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengubah status anggota.');
+    }
+  };
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingMember) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await apiPatch(`/members/${editingMember.id}`, {
+        fullName: editingMember.fullName,
+        phone: editingMember.phone || null,
+        address: editingMember.address || null,
+        status: editingMember.status,
+        notes: editingMember.notes || null,
+      });
+      setEditingMember(null);
+      await loadMembers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memperbarui anggota.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteMember = async () => {
+    if (!confirmDelete) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await apiDelete(`/admin/members/${confirmDelete.id}`);
+      setConfirmDelete(null);
+      await loadMembers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus anggota.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -257,13 +298,33 @@ export function MembersView({ user }: { user: AppUser }) {
                     </td>
                     {canManage && (
                       <td className="px-6 py-3 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => toggleStatus(m)}
-                          className="text-xs font-medium text-slate-700 hover:text-teal-800 cursor-pointer"
-                        >
-                          {m.status === 'ACTIVE' ? 'Nonaktifkan' : 'Aktifkan'}
-                        </button>
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => toggleStatus(m)}
+                            className="text-xs font-medium text-slate-700 hover:text-teal-800 cursor-pointer"
+                          >
+                            {m.status === 'ACTIVE' ? 'Nonaktifkan' : 'Aktifkan'}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Edit anggota ${m.fullName}`}
+                            onClick={() => setEditingMember({ ...m })}
+                            className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              aria-label={`Hapus anggota ${m.fullName}`}
+                              onClick={() => setConfirmDelete(m)}
+                              className="p-1 text-rose-600 hover:text-rose-800 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -273,6 +334,90 @@ export function MembersView({ user }: { user: AppUser }) {
           </table>
         </div>
       </div>
+
+      {editingMember && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEdit}
+            className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-slate-900">
+              Edit Anggota ({editingMember.memberCode})
+            </h2>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Nama Lengkap</span>
+              <input
+                required
+                value={editingMember.fullName}
+                onChange={(e) => setEditingMember({ ...editingMember, fullName: e.target.value })}
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Telepon</span>
+              <input
+                value={editingMember.phone ?? ''}
+                onChange={(e) => setEditingMember({ ...editingMember, phone: e.target.value })}
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Alamat</span>
+              <input
+                value={editingMember.address ?? ''}
+                onChange={(e) => setEditingMember({ ...editingMember, address: e.target.value })}
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Status</span>
+              <select
+                value={editingMember.status}
+                onChange={(e) =>
+                  setEditingMember({
+                    ...editingMember,
+                    status: e.target.value as 'ACTIVE' | 'INACTIVE',
+                  })
+                }
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm bg-white"
+              >
+                <option value="ACTIVE">Aktif</option>
+                <option value="INACTIVE">Nonaktif</option>
+              </select>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+              >
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={confirmDelete !== null}
+        title="Hapus Anggota"
+        description={
+          confirmDelete
+            ? `Hapus anggota "${confirmDelete.fullName}" (${confirmDelete.memberCode}) beserta seluruh tagihan iuran miliknya?`
+            : ''
+        }
+        confirmLabel="Hapus Anggota"
+        busy={submitting}
+        onConfirm={handleDeleteMember}
+        onCancel={() => setConfirmDelete(null)}
+      />
     </div>
   );
 }

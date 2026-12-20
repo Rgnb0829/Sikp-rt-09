@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
@@ -26,6 +26,9 @@ import {
 import {
   calculateAccountBalances,
   calculatePeriodFlow,
+  canAdminDeleteUser,
+  canAdminForceEditOrDeleteTransaction,
+  canAdminUpdateUser,
   canApproveTransaction,
   canDeleteTransactionDirectly,
   canReverseTransaction,
@@ -34,6 +37,7 @@ import {
   fromMinorUnits,
   maskAccountNumber,
   toMinorUnits,
+  validateAdminResetRequest,
   validateAttachmentUpload,
   validateDuesPaymentAllocation,
   validateTransferAccounts,
@@ -56,6 +60,17 @@ const UPLOAD_BASE_DIR = path.resolve(process.cwd(), '.private_uploads');
 function ensureUploadDir() {
   if (!fs.existsSync(UPLOAD_BASE_DIR)) {
     fs.mkdirSync(UPLOAD_BASE_DIR, { recursive: true });
+  }
+}
+
+function safeRemoveAttachmentFile(storageKey: string) {
+  try {
+    const resolvedPath = path.resolve(UPLOAD_BASE_DIR, path.basename(storageKey));
+    if (resolvedPath.startsWith(UPLOAD_BASE_DIR + path.sep) && fs.existsSync(resolvedPath)) {
+      fs.unlinkSync(resolvedPath);
+    }
+  } catch (err) {
+    console.warn('Failed to delete attachment file:', err);
   }
 }
 
@@ -487,6 +502,7 @@ apiRouter.get(
 
 const updateUserSchema = z.object({
   fullName: z.string().min(2).max(120).optional(),
+  email: z.string().email().max(180).optional(),
   role: z.enum(['ADMIN', 'CHAIR', 'TREASURER', 'SECRETARY', 'MEMBER']).optional(),
   isActive: z.boolean().optional(),
 });
@@ -512,10 +528,32 @@ apiRouter.patch(
         sendErr(res, 404, 'NOT_FOUND', 'Pengguna tidak ditemukan.');
         return;
       }
+
+      const [{ activeAdminCount }] = await db
+        .select({ activeAdminCount: sql<number>`count(*)::int` })
+        .from(users)
+        .where(and(eq(users.role, 'ADMIN'), eq(users.isActive, true)));
+
+      const nextRole = parsed.data.role ?? before.role;
+      const nextIsActive = parsed.data.isActive ?? before.isActive;
+      const guard = canAdminUpdateUser({
+        actorRole: req.appUser!.role,
+        currentRole: before.role,
+        currentIsActive: before.isActive,
+        nextRole,
+        nextIsActive,
+        activeAdminCount,
+      });
+      if (!guard.ok) {
+        sendErr(res, guard.code === 'LAST_ADMIN' ? 409 : 403, guard.code, guard.message);
+        return;
+      }
+
       const [updated] = await db
         .update(users)
         .set({
           ...(parsed.data.fullName !== undefined ? { fullName: parsed.data.fullName.trim() } : {}),
+          ...(parsed.data.email !== undefined ? { email: parsed.data.email.trim().toLowerCase() } : {}),
           ...(parsed.data.role !== undefined ? { role: parsed.data.role } : {}),
           ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
           updatedAt: new Date(),
@@ -536,8 +574,8 @@ apiRouter.patch(
         entityType: 'users',
         entityId: targetId,
         summary: `Memperbarui pengguna ${updated.email} (peran: ${updated.role}, aktif: ${updated.isActive})`,
-        beforeJson: { role: before.role, isActive: before.isActive },
-        afterJson: { role: updated.role, isActive: updated.isActive },
+        beforeJson: { fullName: before.fullName, email: before.email, role: before.role, isActive: before.isActive },
+        afterJson: { fullName: updated.fullName, email: updated.email, role: updated.role, isActive: updated.isActive },
         ipAddress: req.ip,
       });
 
@@ -2594,6 +2632,1249 @@ apiRouter.get(
     } catch (error) {
       console.error('Fetch audit logs error:', error);
       sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal memuat audit log.');
+    }
+  },
+);
+
+// ============================================================================
+// ADMIN OVERRIDE: FULL EDIT, DELETE, & RESET TO 0 (ADR-001)
+// Strictly restricted to ADMIN via requireRole('ADMIN')
+// ============================================================================
+
+const adminCreateUserSchema = z.object({
+  fullName: z.string().min(2).max(120),
+  email: z.string().email().max(180),
+  role: z.enum(['ADMIN', 'CHAIR', 'TREASURER', 'SECRETARY', 'MEMBER']),
+  isActive: z.boolean().default(true),
+});
+
+apiRouter.post(
+  '/admin/users',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const parsed = adminCreateUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data pengguna baru tidak valid.', parsed.error.issues);
+        return;
+      }
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const existing = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+        .limit(1);
+      if (existing.length > 0) {
+        sendErr(res, 409, 'DUPLICATE_EMAIL', 'Email tersebut sudah terdaftar.');
+        return;
+      }
+      const [created] = await db
+        .insert(users)
+        .values({
+          uid: `manual:${crypto.randomUUID()}`,
+          email: normalizedEmail,
+          fullName: parsed.data.fullName.trim(),
+          role: parsed.data.role,
+          isActive: parsed.data.isActive,
+        })
+        .returning({
+          id: users.id,
+          uid: users.uid,
+          email: users.email,
+          fullName: users.fullName,
+          role: users.role,
+          isActive: users.isActive,
+          createdAt: users.createdAt,
+        });
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_USER_CREATED',
+        entityType: 'users',
+        entityId: created.id,
+        summary: `Admin menambahkan akun ${created.email} dengan peran ${created.role}`,
+        afterJson: { email: created.email, role: created.role, isActive: created.isActive },
+        ipAddress: req.ip,
+      });
+
+      sendOk(req, res, created, 201);
+    } catch (error) {
+      console.error('Admin create user error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menambahkan akun pengguna.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/users/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID pengguna tidak valid.');
+        return;
+      }
+      const reassign = req.query.reassign === 'true';
+
+      const [target] = await db.select().from(users).where(eq(users.id, targetId)).limit(1);
+      if (!target) {
+        sendErr(res, 404, 'NOT_FOUND', 'Pengguna tidak ditemukan.');
+        return;
+      }
+
+      const [{ activeAdminCount }] = await db
+        .select({ activeAdminCount: sql<number>`count(*)::int` })
+        .from(users)
+        .where(and(eq(users.role, 'ADMIN'), eq(users.isActive, true)));
+
+      const guard = canAdminDeleteUser({
+        actorUserId: req.appUser!.id,
+        actorRole: req.appUser!.role,
+        targetUserId: target.id,
+        targetRole: target.role,
+        targetIsActive: target.isActive,
+        activeAdminCount,
+      });
+      if (!guard.ok) {
+        sendErr(res, guard.code === 'FORBIDDEN' ? 403 : 409, guard.code, guard.message);
+        return;
+      }
+
+      // Check non-nullable FK ownership counts
+      const [txCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactions)
+        .where(eq(transactions.createdById, targetId));
+      const [dpCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(duesPeriods)
+        .where(eq(duesPeriods.createdById, targetId));
+      const [attCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactionAttachments)
+        .where(eq(transactionAttachments.uploadedById, targetId));
+      const [histCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactionStatusHistory)
+        .where(eq(transactionStatusHistory.changedById, targetId));
+      const [pubCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(reportPublications)
+        .where(eq(reportPublications.publishedById, targetId));
+      const [recCnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(reconciliationRecords)
+        .where(eq(reconciliationRecords.checkedById, targetId));
+
+      const totalOwned =
+        txCnt.count + dpCnt.count + attCnt.count + histCnt.count + pubCnt.count + recCnt.count;
+
+      if (totalOwned > 0 && !reassign) {
+        sendErr(
+          res,
+          409,
+          'USER_HAS_RECORDS',
+          `Pengguna masih tercatat pada ${totalOwned} data riwayat/transaksi. Gunakan opsi alihkan ke Admin saat menghapus atau reset data terkait terlebih dahulu.`,
+        );
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        const fallbackId = req.appUser!.id;
+        // Nullify nullable refs
+        await tx.update(members).set({ userId: null }).where(eq(members.userId, targetId));
+        await tx.update(auditLogs).set({ actorUserId: null }).where(eq(auditLogs.actorUserId, targetId));
+        await tx.update(orgSettings).set({ updatedById: null }).where(eq(orgSettings.updatedById, targetId));
+        await tx.update(transactions).set({ approvedById: null }).where(eq(transactions.approvedById, targetId));
+
+        if (reassign) {
+          await tx.update(transactions).set({ createdById: fallbackId }).where(eq(transactions.createdById, targetId));
+          await tx.update(duesPeriods).set({ createdById: fallbackId }).where(eq(duesPeriods.createdById, targetId));
+          await tx.update(transactionAttachments).set({ uploadedById: fallbackId }).where(eq(transactionAttachments.uploadedById, targetId));
+          await tx.update(transactionStatusHistory).set({ changedById: fallbackId }).where(eq(transactionStatusHistory.changedById, targetId));
+          await tx.update(reportPublications).set({ publishedById: fallbackId }).where(eq(reportPublications.publishedById, targetId));
+          await tx.update(reconciliationRecords).set({ checkedById: fallbackId }).where(eq(reconciliationRecords.checkedById, targetId));
+        }
+
+        await tx.delete(users).where(eq(users.id, targetId));
+      });
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_USER_DELETED',
+        entityType: 'users',
+        entityId: targetId,
+        summary: `Admin menghapus akun pengguna ${target.email} (peran sebelumnya: ${target.role})`,
+        beforeJson: { email: target.email, fullName: target.fullName, role: target.role },
+        ipAddress: req.ip,
+      });
+
+      sendOk(req, res, { id: targetId, deleted: true });
+    } catch (error) {
+      console.error('Admin delete user error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus akun pengguna.');
+    }
+  },
+);
+
+const adminPatchTxSchema = z.object({
+  type: z.enum(['OPENING_BALANCE', 'INCOME', 'EXPENSE', 'TRANSFER', 'REVERSAL']).optional(),
+  incomeSource: z.enum(['INC-001', 'INC-002', 'INC-003']).nullable().optional(),
+  status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'VOIDED']).optional(),
+  txDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  accountId: z.number().int().positive().nullable().optional(),
+  transferFromAccountId: z.number().int().positive().nullable().optional(),
+  transferToAccountId: z.number().int().positive().nullable().optional(),
+  categoryId: z.number().int().positive().nullable().optional(),
+  contributorId: z.number().int().positive().nullable().optional(),
+  description: z.string().min(1).max(400).optional(),
+  referenceNumber: z.string().max(80).nullable().optional(),
+  decisionNotes: z.string().max(400).nullable().optional(),
+});
+
+apiRouter.patch(
+  '/admin/transactions/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!canAdminForceEditOrDeleteTransaction(req.appUser!.role)) {
+        sendErr(res, 403, 'FORBIDDEN', 'Hanya Admin yang berwenang mengubah transaksi secara langsung.');
+        return;
+      }
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID transaksi tidak valid.');
+        return;
+      }
+      const parsed = adminPatchTxSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Perubahan transaksi tidak valid.', parsed.error.issues);
+        return;
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const [before] = await tx.select().from(transactions).where(eq(transactions.id, id)).limit(1);
+        if (!before) return null;
+
+        const nextType = parsed.data.type ?? before.type;
+        const nextAmount =
+          parsed.data.amount !== undefined
+            ? fromMinorUnits(toMinorUnits(parsed.data.amount))
+            : before.amount;
+        const nextStatus = parsed.data.status ?? before.status;
+
+        const [updated] = await tx
+          .update(transactions)
+          .set({
+            type: nextType,
+            incomeSource:
+              parsed.data.incomeSource !== undefined ? parsed.data.incomeSource : before.incomeSource,
+            status: nextStatus,
+            txDate: parsed.data.txDate ?? before.txDate,
+            amount: nextAmount,
+            accountId: parsed.data.accountId !== undefined ? parsed.data.accountId : before.accountId,
+            transferFromAccountId:
+              parsed.data.transferFromAccountId !== undefined
+                ? parsed.data.transferFromAccountId
+                : before.transferFromAccountId,
+            transferToAccountId:
+              parsed.data.transferToAccountId !== undefined
+                ? parsed.data.transferToAccountId
+                : before.transferToAccountId,
+            categoryId:
+              parsed.data.categoryId !== undefined ? parsed.data.categoryId : before.categoryId,
+            contributorId:
+              parsed.data.contributorId !== undefined
+                ? parsed.data.contributorId
+                : before.contributorId,
+            description:
+              parsed.data.description !== undefined
+                ? parsed.data.description.trim()
+                : before.description,
+            referenceNumber:
+              parsed.data.referenceNumber !== undefined
+                ? parsed.data.referenceNumber?.trim() || null
+                : before.referenceNumber,
+            decisionNotes:
+              parsed.data.decisionNotes !== undefined
+                ? parsed.data.decisionNotes?.trim() || null
+                : before.decisionNotes,
+            ...(nextStatus === 'APPROVED' && before.status !== 'APPROVED'
+              ? { approvedById: req.appUser!.id, approvedAt: new Date() }
+              : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(transactions.id, id))
+          .returning();
+
+        // Keep single dues_payment allocation in sync if nominal edited
+        const linkedDues = await tx
+          .select()
+          .from(duesPayments)
+          .where(eq(duesPayments.transactionId, id));
+        if (linkedDues.length === 1 && parsed.data.amount !== undefined) {
+          await tx
+            .update(duesPayments)
+            .set({ allocatedAmount: nextAmount })
+            .where(eq(duesPayments.id, linkedDues[0].id));
+        }
+
+        // Recalculate affected invoices (both direct and reversal target)
+        const affectedInvoices = new Set<number>(linkedDues.map((d) => d.invoiceId));
+        if (updated.reversalOfTransactionId != null) {
+          const origDues = await tx
+            .select({ invoiceId: duesPayments.invoiceId })
+            .from(duesPayments)
+            .where(eq(duesPayments.transactionId, updated.reversalOfTransactionId));
+          for (const d of origDues) affectedInvoices.add(d.invoiceId);
+        }
+        for (const invId of affectedInvoices) {
+          await recalculateInvoiceFromDb(tx, invId);
+        }
+
+        await tx.insert(transactionStatusHistory).values({
+          transactionId: id,
+          fromStatus: before.status,
+          toStatus: nextStatus,
+          changedById: req.appUser!.id,
+          note: `Diubah langsung oleh Admin (${parsed.data.decisionNotes?.trim() || 'penyesuaian data'})`,
+        });
+
+        return { before, updated };
+      });
+
+      if (!result) {
+        sendErr(res, 404, 'NOT_FOUND', 'Transaksi tidak ditemukan.');
+        return;
+      }
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_TRANSACTION_EDITED',
+        entityType: 'transactions',
+        entityId: id,
+        summary: `Admin mengubah transaksi ${result.updated.txCode} (${result.updated.status}, Rp ${result.updated.amount})`,
+        beforeJson: {
+          type: result.before.type,
+          status: result.before.status,
+          amount: result.before.amount,
+          txDate: result.before.txDate,
+          description: result.before.description,
+        },
+        afterJson: {
+          type: result.updated.type,
+          status: result.updated.status,
+          amount: result.updated.amount,
+          txDate: result.updated.txDate,
+          description: result.updated.description,
+        },
+        ipAddress: req.ip,
+      });
+
+      const [hydrated] = await hydrateTransactions([result.updated]);
+      sendOk(req, res, hydrated);
+    } catch (error) {
+      console.error('Admin patch transaction error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal mengubah transaksi.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/transactions/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!canAdminForceEditOrDeleteTransaction(req.appUser!.role)) {
+        sendErr(res, 403, 'FORBIDDEN', 'Hanya Admin yang berwenang menghapus transaksi secara permanen.');
+        return;
+      }
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID transaksi tidak valid.');
+        return;
+      }
+
+      const deleted = await db.transaction(async (tx) => {
+        const [target] = await tx.select().from(transactions).where(eq(transactions.id, id)).limit(1);
+        if (!target) return null;
+
+        // Gather linked invoices (both this tx and any reversal target)
+        const directDues = await tx
+          .select({ invoiceId: duesPayments.invoiceId })
+          .from(duesPayments)
+          .where(eq(duesPayments.transactionId, id));
+        const affectedInvoiceIds = new Set<number>(directDues.map((d) => d.invoiceId));
+        if (target.reversalOfTransactionId != null) {
+          const origDues = await tx
+            .select({ invoiceId: duesPayments.invoiceId })
+            .from(duesPayments)
+            .where(eq(duesPayments.transactionId, target.reversalOfTransactionId));
+          for (const d of origDues) affectedInvoiceIds.add(d.invoiceId);
+        }
+
+        // Gather attachments to clean from disk after commit
+        const attRows = await tx
+          .select({ storageKey: transactionAttachments.storageKey })
+          .from(transactionAttachments)
+          .where(eq(transactionAttachments.transactionId, id));
+
+        // Find child reversals referencing this transaction and detach them cleanly
+        const childRevs = await tx
+          .select({ id: transactions.id })
+          .from(transactions)
+          .where(eq(transactions.reversalOfTransactionId, id));
+        if (childRevs.length > 0) {
+          await tx
+            .update(transactions)
+            .set({ reversalOfTransactionId: null })
+            .where(eq(transactions.reversalOfTransactionId, id));
+        }
+
+        await tx.delete(duesPayments).where(eq(duesPayments.transactionId, id));
+        await tx.delete(wasteSales).where(eq(wasteSales.transactionId, id));
+        await tx.delete(transactionAttachments).where(eq(transactionAttachments.transactionId, id));
+        await tx.delete(transactionStatusHistory).where(eq(transactionStatusHistory.transactionId, id));
+        await tx.delete(transactions).where(eq(transactions.id, id));
+
+        for (const invId of affectedInvoiceIds) {
+          await recalculateInvoiceFromDb(tx, invId);
+        }
+
+        return { target, storageKeys: attRows.map((a) => a.storageKey) };
+      });
+
+      if (!deleted) {
+        sendErr(res, 404, 'NOT_FOUND', 'Transaksi tidak ditemukan.');
+        return;
+      }
+
+      for (const key of deleted.storageKeys) {
+        safeRemoveAttachmentFile(key);
+      }
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_TRANSACTION_DELETED',
+        entityType: 'transactions',
+        entityId: id,
+        summary: `Admin menghapus permanen transaksi ${deleted.target.txCode} (${deleted.target.status}, Rp ${deleted.target.amount})`,
+        beforeJson: deleted.target,
+        ipAddress: req.ip,
+      });
+
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete transaction error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus permanen transaksi.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/audit-logs/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID audit log tidak valid.');
+        return;
+      }
+      const deleted = await db.delete(auditLogs).where(eq(auditLogs.id, id)).returning({ id: auditLogs.id });
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Entri audit log tidak ditemukan.');
+        return;
+      }
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete audit log error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus entri audit log.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/audit-logs',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const deleted = await db.delete(auditLogs).returning({ id: auditLogs.id });
+      sendOk(req, res, { deletedCount: deleted.length });
+    } catch (error) {
+      console.error('Admin clear audit logs error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal mengosongkan audit log.');
+    }
+  },
+);
+
+const adminCashAccountPatchSchema = z.object({
+  name: z.string().min(2).max(100).optional(),
+  type: z.enum(['CASH', 'BANK']).optional(),
+  bankName: z.string().max(80).nullable().optional(),
+  accountNumber: z.string().max(50).nullable().optional(),
+  accountHolder: z.string().max(120).nullable().optional(),
+  description: z.string().max(250).nullable().optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.patch(
+  '/admin/cash-accounts/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID akun kas tidak valid.');
+        return;
+      }
+      const parsed = adminCashAccountPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data akun kas tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [before] = await db.select().from(cashAccounts).where(eq(cashAccounts.id, id)).limit(1);
+      if (!before) {
+        sendErr(res, 404, 'NOT_FOUND', 'Akun kas tidak ditemukan.');
+        return;
+      }
+      const [updated] = await db
+        .update(cashAccounts)
+        .set({
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+          ...(parsed.data.type !== undefined ? { type: parsed.data.type } : {}),
+          ...(parsed.data.bankName !== undefined ? { bankName: parsed.data.bankName?.trim() || null } : {}),
+          ...(parsed.data.accountNumber !== undefined ? { accountNumber: parsed.data.accountNumber?.trim() || null } : {}),
+          ...(parsed.data.accountHolder !== undefined ? { accountHolder: parsed.data.accountHolder?.trim() || null } : {}),
+          ...(parsed.data.description !== undefined ? { description: parsed.data.description?.trim() || null } : {}),
+          ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(cashAccounts.id, id))
+        .returning();
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CASH_ACCOUNT_UPDATED',
+        entityType: 'cash_accounts',
+        entityId: id,
+        summary: `Admin mengubah akun kas ${updated.name}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch cash account error:', error);
+      sendErr(res, 400, 'ACCOUNT_UPDATE_FAILED', 'Gagal mengubah akun kas. Pastikan nama akun unik.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/cash-accounts/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID akun kas tidak valid.');
+        return;
+      }
+      const txRefs = await db
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(
+          sql`${transactions.accountId} = ${id} OR ${transactions.transferFromAccountId} = ${id} OR ${transactions.transferToAccountId} = ${id}`,
+        )
+        .limit(1);
+      if (txRefs.length > 0) {
+        sendErr(
+          res,
+          409,
+          'ACCOUNT_IN_USE',
+          'Akun kas masih digunakan oleh transaksi. Hapus/reset transaksi terkait atau nonaktifkan akun.',
+        );
+        return;
+      }
+      await db.delete(reconciliationRecords).where(eq(reconciliationRecords.accountId, id));
+      const deleted = await db.delete(cashAccounts).where(eq(cashAccounts.id, id)).returning();
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Akun kas tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CASH_ACCOUNT_DELETED',
+        entityType: 'cash_accounts',
+        entityId: id,
+        summary: `Admin menghapus akun kas ${deleted[0].name}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete cash account error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus akun kas.');
+    }
+  },
+);
+
+const adminCategoryPatchSchema = z.object({
+  name: z.string().min(2).max(100).optional(),
+  kind: z.enum(['INCOME', 'EXPENSE']).optional(),
+  description: z.string().max(250).nullable().optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.patch(
+  '/admin/categories/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID kategori tidak valid.');
+        return;
+      }
+      const parsed = adminCategoryPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data kategori tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [updated] = await db
+        .update(transactionCategories)
+        .set({
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+          ...(parsed.data.kind !== undefined ? { kind: parsed.data.kind } : {}),
+          ...(parsed.data.description !== undefined ? { description: parsed.data.description?.trim() || null } : {}),
+          ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
+        })
+        .where(eq(transactionCategories.id, id))
+        .returning();
+      if (!updated) {
+        sendErr(res, 404, 'NOT_FOUND', 'Kategori tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CATEGORY_UPDATED',
+        entityType: 'transaction_categories',
+        entityId: id,
+        summary: `Admin mengubah kategori ${updated.name}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch category error:', error);
+      sendErr(res, 400, 'CATEGORY_UPDATE_FAILED', 'Gagal mengubah kategori.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/categories/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID kategori tidak valid.');
+        return;
+      }
+      const txRefs = await db
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(eq(transactions.categoryId, id))
+        .limit(1);
+      if (txRefs.length > 0) {
+        sendErr(
+          res,
+          409,
+          'CATEGORY_IN_USE',
+          'Kategori masih dipakai oleh transaksi. Hapus/ubah transaksi terkait terlebih dahulu.',
+        );
+        return;
+      }
+      const deleted = await db.delete(transactionCategories).where(eq(transactionCategories.id, id)).returning();
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Kategori tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CATEGORY_DELETED',
+        entityType: 'transaction_categories',
+        entityId: id,
+        summary: `Admin menghapus kategori ${deleted[0].name}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete category error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus kategori.');
+    }
+  },
+);
+
+const adminContributorPatchSchema = z.object({
+  name: z.string().min(2).max(120).optional(),
+  contactPerson: z.string().max(100).nullable().optional(),
+  phone: z.string().max(30).nullable().optional(),
+  address: z.string().max(250).nullable().optional(),
+  notes: z.string().max(300).nullable().optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.patch(
+  '/admin/contributors/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID kontributor tidak valid.');
+        return;
+      }
+      const parsed = adminContributorPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data kontributor tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [updated] = await db
+        .update(contributors)
+        .set({
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+          ...(parsed.data.contactPerson !== undefined ? { contactPerson: parsed.data.contactPerson?.trim() || null } : {}),
+          ...(parsed.data.phone !== undefined ? { phone: parsed.data.phone?.trim() || null } : {}),
+          ...(parsed.data.address !== undefined ? { address: parsed.data.address?.trim() || null } : {}),
+          ...(parsed.data.notes !== undefined ? { notes: parsed.data.notes?.trim() || null } : {}),
+          ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
+        })
+        .where(eq(contributors.id, id))
+        .returning();
+      if (!updated) {
+        sendErr(res, 404, 'NOT_FOUND', 'Kontributor tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CONTRIBUTOR_UPDATED',
+        entityType: 'contributors',
+        entityId: id,
+        summary: `Admin mengubah kontributor ${updated.name}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch contributor error:', error);
+      sendErr(res, 400, 'CONTRIBUTOR_UPDATE_FAILED', 'Gagal mengubah kontributor.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/contributors/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID kontributor tidak valid.');
+        return;
+      }
+      await db.transaction(async (tx) => {
+        await tx
+          .update(transactions)
+          .set({ contributorId: null })
+          .where(eq(transactions.contributorId, id));
+        const deleted = await tx.delete(contributors).where(eq(contributors.id, id)).returning();
+        if (!deleted.length) {
+          throw new Error('NOT_FOUND');
+        }
+      });
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_CONTRIBUTOR_DELETED',
+        entityType: 'contributors',
+        entityId: id,
+        summary: `Admin menghapus kontributor #${id}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'NOT_FOUND') {
+        sendErr(res, 404, 'NOT_FOUND', 'Kontributor tidak ditemukan.');
+        return;
+      }
+      console.error('Admin delete contributor error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus kontributor.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/members/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID anggota tidak valid.');
+        return;
+      }
+      const deleted = await db.transaction(async (tx) => {
+        const [member] = await tx.select().from(members).where(eq(members.id, id)).limit(1);
+        if (!member) return null;
+        const invs = await tx
+          .select({ id: duesInvoices.id })
+          .from(duesInvoices)
+          .where(eq(duesInvoices.memberId, id));
+        if (invs.length > 0) {
+          const invIds = invs.map((i) => i.id);
+          await tx.delete(duesPayments).where(inArray(duesPayments.invoiceId, invIds));
+          await tx.delete(duesInvoices).where(inArray(duesInvoices.id, invIds));
+        }
+        await tx.delete(members).where(eq(members.id, id));
+        return member;
+      });
+      if (!deleted) {
+        sendErr(res, 404, 'NOT_FOUND', 'Anggota tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_MEMBER_DELETED',
+        entityType: 'members',
+        entityId: id,
+        summary: `Admin menghapus anggota ${deleted.memberCode} - ${deleted.fullName}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete member error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus anggota.');
+    }
+  },
+);
+
+const adminPeriodPatchSchema = z.object({
+  name: z.string().min(2).max(120).optional(),
+  cadence: z.enum(['WEEKLY', 'MONTHLY', 'CUSTOM']).optional(),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  allowPartial: z.boolean().optional(),
+  notes: z.string().max(400).nullable().optional(),
+});
+
+apiRouter.patch(
+  '/admin/dues/periods/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID periode tidak valid.');
+        return;
+      }
+      const parsed = adminPeriodPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data periode tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [updated] = await db
+        .update(duesPeriods)
+        .set({
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+          ...(parsed.data.cadence !== undefined ? { cadence: parsed.data.cadence } : {}),
+          ...(parsed.data.amount !== undefined ? { amount: fromMinorUnits(toMinorUnits(parsed.data.amount)) } : {}),
+          ...(parsed.data.dueDate !== undefined ? { dueDate: parsed.data.dueDate } : {}),
+          ...(parsed.data.allowPartial !== undefined ? { allowPartial: parsed.data.allowPartial } : {}),
+          ...(parsed.data.notes !== undefined ? { notes: parsed.data.notes?.trim() || null } : {}),
+        })
+        .where(eq(duesPeriods.id, id))
+        .returning();
+      if (!updated) {
+        sendErr(res, 404, 'NOT_FOUND', 'Periode iuran tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_DUES_PERIOD_UPDATED',
+        entityType: 'dues_periods',
+        entityId: id,
+        summary: `Admin mengubah periode iuran ${updated.code}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch period error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal mengubah periode iuran.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/dues/periods/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID periode tidak valid.');
+        return;
+      }
+      const deleted = await db.transaction(async (tx) => {
+        const [period] = await tx.select().from(duesPeriods).where(eq(duesPeriods.id, id)).limit(1);
+        if (!period) return null;
+        const invs = await tx.select({ id: duesInvoices.id }).from(duesInvoices).where(eq(duesInvoices.periodId, id));
+        if (invs.length > 0) {
+          const invIds = invs.map((i) => i.id);
+          await tx.delete(duesPayments).where(inArray(duesPayments.invoiceId, invIds));
+          await tx.delete(duesInvoices).where(inArray(duesInvoices.id, invIds));
+        }
+        await tx.delete(duesPeriods).where(eq(duesPeriods.id, id));
+        return period;
+      });
+      if (!deleted) {
+        sendErr(res, 404, 'NOT_FOUND', 'Periode iuran tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_DUES_PERIOD_DELETED',
+        entityType: 'dues_periods',
+        entityId: id,
+        summary: `Admin menghapus periode iuran ${deleted.code} beserta tagihan terkait`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete period error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus periode iuran.');
+    }
+  },
+);
+
+const adminInvoicePatchSchema = z.object({
+  amountSnapshot: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  paidAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  status: z.enum(['OPEN', 'PARTIAL', 'PAID']).optional(),
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+apiRouter.patch(
+  '/admin/dues/invoices/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID tagihan tidak valid.');
+        return;
+      }
+      const parsed = adminInvoicePatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data tagihan tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [updated] = await db
+        .update(duesInvoices)
+        .set({
+          ...(parsed.data.amountSnapshot !== undefined
+            ? { amountSnapshot: fromMinorUnits(toMinorUnits(parsed.data.amountSnapshot)) }
+            : {}),
+          ...(parsed.data.paidAmount !== undefined
+            ? { paidAmount: fromMinorUnits(toMinorUnits(parsed.data.paidAmount)) }
+            : {}),
+          ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
+          ...(parsed.data.dueDate !== undefined ? { dueDate: parsed.data.dueDate } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(duesInvoices.id, id))
+        .returning();
+      if (!updated) {
+        sendErr(res, 404, 'NOT_FOUND', 'Tagihan tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_DUES_INVOICE_UPDATED',
+        entityType: 'dues_invoices',
+        entityId: id,
+        summary: `Admin mengubah tagihan ${updated.invoiceCode} (${updated.status})`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch invoice error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal mengubah tagihan.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/dues/invoices/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID tagihan tidak valid.');
+        return;
+      }
+      const deleted = await db.transaction(async (tx) => {
+        await tx.delete(duesPayments).where(eq(duesPayments.invoiceId, id));
+        return tx.delete(duesInvoices).where(eq(duesInvoices.id, id)).returning();
+      });
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Tagihan tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_DUES_INVOICE_DELETED',
+        entityType: 'dues_invoices',
+        entityId: id,
+        summary: `Admin menghapus tagihan ${deleted[0].invoiceCode}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete invoice error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus tagihan.');
+    }
+  },
+);
+
+const adminPublicationPatchSchema = z.object({
+  title: z.string().min(4).max(160).optional(),
+  isPublished: z.boolean().optional(),
+});
+
+apiRouter.patch(
+  '/admin/publications/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID publikasi tidak valid.');
+        return;
+      }
+      const parsed = adminPublicationPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'Data publikasi tidak valid.', parsed.error.issues);
+        return;
+      }
+      const [updated] = await db
+        .update(reportPublications)
+        .set({
+          ...(parsed.data.title !== undefined ? { title: parsed.data.title.trim() } : {}),
+          ...(parsed.data.isPublished !== undefined
+            ? {
+                isPublished: parsed.data.isPublished,
+                publishedAt: parsed.data.isPublished ? new Date() : null,
+              }
+            : {}),
+        })
+        .where(eq(reportPublications.id, id))
+        .returning();
+      if (!updated) {
+        sendErr(res, 404, 'NOT_FOUND', 'Publikasi tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_PUBLICATION_UPDATED',
+        entityType: 'report_publications',
+        entityId: id,
+        summary: `Admin mengubah publikasi ${updated.pubCode}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, updated);
+    } catch (error) {
+      console.error('Admin patch publication error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal mengubah publikasi.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/publications/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID publikasi tidak valid.');
+        return;
+      }
+      const deleted = await db
+        .delete(reportPublications)
+        .where(eq(reportPublications.id, id))
+        .returning();
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Publikasi tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_PUBLICATION_DELETED',
+        entityType: 'report_publications',
+        entityId: id,
+        summary: `Admin menghapus publikasi ${deleted[0].pubCode}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete publication error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus publikasi.');
+    }
+  },
+);
+
+apiRouter.delete(
+  '/admin/reconciliations/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        sendErr(res, 400, 'VALIDATION_ERROR', 'ID rekonsiliasi tidak valid.');
+        return;
+      }
+      const deleted = await db
+        .delete(reconciliationRecords)
+        .where(eq(reconciliationRecords.id, id))
+        .returning();
+      if (!deleted.length) {
+        sendErr(res, 404, 'NOT_FOUND', 'Rekonsiliasi tidak ditemukan.');
+        return;
+      }
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        action: 'ADMIN_RECONCILIATION_DELETED',
+        entityType: 'reconciliation_records',
+        entityId: id,
+        summary: `Admin menghapus riwayat rekonsiliasi #${id}`,
+        ipAddress: req.ip,
+      });
+      sendOk(req, res, { id, deleted: true });
+    } catch (error) {
+      console.error('Admin delete reconciliation error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menghapus rekonsiliasi.');
+    }
+  },
+);
+
+apiRouter.post(
+  '/admin/reset',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const scopeRaw = String(req.body?.scope ?? '');
+      const confirmationText = String(req.body?.confirmationText ?? '');
+      const check = validateAdminResetRequest({
+        actorRole: req.appUser!.role,
+        scope: scopeRaw,
+        confirmationText,
+      });
+      if (!check.ok) {
+        const status = check.code === 'FORBIDDEN' ? 403 : 400;
+        sendErr(res, status, check.code, check.message);
+        return;
+      }
+
+      const storageKeysToDelete: string[] = [];
+
+      await db.transaction(async (tx) => {
+        const wipeTransactions = async () => {
+          const atts = await tx.select({ storageKey: transactionAttachments.storageKey }).from(transactionAttachments);
+          for (const a of atts) storageKeysToDelete.push(a.storageKey);
+          await tx.delete(duesPayments);
+          await tx.delete(wasteSales);
+          await tx.delete(transactionAttachments);
+          await tx.delete(transactionStatusHistory);
+          await tx.delete(transactions);
+          await tx.update(duesInvoices).set({ paidAmount: '0.00', status: 'OPEN', updatedAt: new Date() });
+        };
+
+        if (check.scope === 'transactions') {
+          await wipeTransactions();
+        } else if (check.scope === 'audit_logs') {
+          await tx.delete(auditLogs);
+        } else if (check.scope === 'dues') {
+          await tx.delete(duesPayments);
+          await tx.delete(duesInvoices);
+          await tx.delete(duesPeriods);
+        } else if (check.scope === 'reconciliations') {
+          await tx.delete(reconciliationRecords);
+        } else if (check.scope === 'publications') {
+          await tx.delete(reportPublications);
+        } else if (check.scope === 'all_financial') {
+          await wipeTransactions();
+          await tx.delete(reconciliationRecords);
+          await tx.delete(reportPublications);
+          await tx.delete(duesInvoices);
+          await tx.delete(duesPeriods);
+        } else if (check.scope === 'full_reset') {
+          await wipeTransactions();
+          await tx.delete(reconciliationRecords);
+          await tx.delete(reportPublications);
+          await tx.delete(duesInvoices);
+          await tx.delete(duesPeriods);
+          await tx.delete(members);
+          await tx.delete(contributors);
+          await tx.delete(cashAccounts);
+          await tx.delete(auditLogs);
+          await tx.update(orgSettings).set({ updatedById: req.appUser!.id });
+          // Remove all users except the currently signed-in ADMIN
+          await tx.delete(users).where(ne(users.id, req.appUser!.id));
+        }
+      });
+
+      for (const key of storageKeysToDelete) {
+        safeRemoveAttachmentFile(key);
+      }
+
+      if (check.scope === 'full_reset') {
+        await ensureBaseSeedData();
+      } else if (check.scope !== 'audit_logs') {
+        await recordAuditLog({
+          actorUserId: req.appUser!.id,
+          action: 'ADMIN_RESET_EXECUTED',
+          entityType: 'system',
+          entityId: check.scope,
+          summary: `Admin menjalankan reset data ke 0 untuk cakupan: ${check.scope}`,
+          ipAddress: req.ip,
+        });
+      }
+
+      sendOk(req, res, { scope: check.scope, reset: true });
+    } catch (error) {
+      console.error('Admin reset error:', error);
+      sendErr(res, 500, 'INTERNAL_ERROR', 'Gagal menjalankan reset data ke 0.');
     }
   },
 );

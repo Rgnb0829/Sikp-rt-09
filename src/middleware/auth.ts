@@ -16,10 +16,33 @@ export async function getOrCreateAppUser(
   uid: string,
   email: string,
   displayName?: string,
+  emailVerified = false,
 ): Promise<AppUser> {
   try {
     const existing = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
     let userRow = existing[0];
+
+    if (!userRow && email && emailVerified) {
+      const normalizedEmail = email.trim().toLowerCase();
+      const byEmail = await db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+        .limit(1);
+      if (byEmail[0] && byEmail[0].uid.startsWith('manual:')) {
+        const claimed = await db
+          .update(users)
+          .set({
+            uid,
+            email,
+            fullName: byEmail[0].fullName || (displayName || email.split('@')[0] || 'Pengguna').slice(0, 120),
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, byEmail[0].id))
+          .returning();
+        userRow = claimed[0];
+      }
+    }
 
     if (!userRow) {
       // Check if this is the very first user in the database -> assign ADMIN
@@ -115,6 +138,7 @@ export const requireAuth = async (
       decoded.uid,
       decoded.email ?? '',
       typeof decoded.name === 'string' ? decoded.name : undefined,
+      decoded.email_verified === true,
     );
     if (!appUser.isActive) {
       res.status(403).json({

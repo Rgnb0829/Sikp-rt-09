@@ -419,3 +419,118 @@ export function escapeCsvCell(raw: string | number | null | undefined): string {
   const escaped = formulaSafe.replace(/"/g, '""');
   return `"${escaped}"`;
 }
+
+/**
+ * Admin Override & Reset-to-0 Guards (ADR-001)
+ * Strictly restricted to ADMIN; prevents self-deletion and losing the last active ADMIN.
+ */
+export const ADMIN_RESET_SCOPES = [
+  'transactions',
+  'audit_logs',
+  'dues',
+  'reconciliations',
+  'publications',
+  'all_financial',
+  'full_reset',
+] as const;
+
+export type AdminResetScope = (typeof ADMIN_RESET_SCOPES)[number];
+
+export function isAdminResetScope(scope: string): scope is AdminResetScope {
+  return (ADMIN_RESET_SCOPES as readonly string[]).includes(scope);
+}
+
+export function canAdminForceEditOrDeleteTransaction(actorRole: UserRole): boolean {
+  return actorRole === 'ADMIN';
+}
+
+export function canAdminDeleteUser(params: {
+  actorUserId: number;
+  actorRole: UserRole;
+  targetUserId: number;
+  targetRole: UserRole;
+  targetIsActive: boolean;
+  activeAdminCount: number;
+}): { ok: true } | { ok: false; code: 'FORBIDDEN' | 'SELF_DELETE' | 'LAST_ADMIN'; message: string } {
+  if (params.actorRole !== 'ADMIN') {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'Hanya Admin yang berwenang menghapus akun pengguna.',
+    };
+  }
+  if (params.actorUserId === params.targetUserId) {
+    return {
+      ok: false,
+      code: 'SELF_DELETE',
+      message: 'Anda tidak dapat menghapus akun Admin yang sedang digunakan.',
+    };
+  }
+  if (params.targetRole === 'ADMIN' && params.targetIsActive && params.activeAdminCount <= 1) {
+    return {
+      ok: false,
+      code: 'LAST_ADMIN',
+      message: 'Tidak dapat menghapus satu-satunya akun Admin aktif.',
+    };
+  }
+  return { ok: true };
+}
+
+export function canAdminUpdateUser(params: {
+  actorRole: UserRole;
+  currentRole: UserRole;
+  currentIsActive: boolean;
+  nextRole: UserRole;
+  nextIsActive: boolean;
+  activeAdminCount: number;
+}): { ok: true } | { ok: false; code: 'FORBIDDEN' | 'LAST_ADMIN'; message: string } {
+  if (params.actorRole !== 'ADMIN') {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'Hanya Admin yang berwenang mengubah akun atau peran pengguna.',
+    };
+  }
+  const currentlyActiveAdmin = params.currentRole === 'ADMIN' && params.currentIsActive;
+  const staysActiveAdmin = params.nextRole === 'ADMIN' && params.nextIsActive;
+  if (currentlyActiveAdmin && !staysActiveAdmin && params.activeAdminCount <= 1) {
+    return {
+      ok: false,
+      code: 'LAST_ADMIN',
+      message: 'Minimal harus terdapat satu akun Admin aktif di sistem.',
+    };
+  }
+  return { ok: true };
+}
+
+export function validateAdminResetRequest(params: {
+  actorRole: UserRole;
+  scope: string;
+  confirmationText: string;
+}):
+  | { ok: true; scope: AdminResetScope }
+  | { ok: false; code: 'FORBIDDEN' | 'INVALID_SCOPE' | 'CONFIRMATION_REQUIRED'; message: string } {
+  if (params.actorRole !== 'ADMIN') {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'Hanya Admin yang berwenang melakukan reset data ke 0.',
+    };
+  }
+  if (!isAdminResetScope(params.scope)) {
+    return {
+      ok: false,
+      code: 'INVALID_SCOPE',
+      message: 'Cakupan reset data tidak dikenali.',
+    };
+  }
+  if (params.confirmationText.trim() !== 'RESET') {
+    return {
+      ok: false,
+      code: 'CONFIRMATION_REQUIRED',
+      message: 'Ketik kata RESET dengan huruf kapital untuk mengonfirmasi penghapusan massal.',
+    };
+  }
+  return { ok: true, scope: params.scope };
+}
+

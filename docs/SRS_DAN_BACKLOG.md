@@ -72,3 +72,23 @@ Perubahan stack dari dokumen pra-produksi dicatat secara transparan di sini tanp
 ### Phase 5 — Verifikasi & Acceptance Criteria (AC-01 s.d. AC-14)
 - [x] Unit test perhitungan ledger, iuran, RBAC, reversal, masking rekening, validasi lampiran (`src/lib/ledger.test.ts`)
 - [x] Verifikasi compile, lint, dan uji visual desktop & mobile di browser
+
+### Phase 6 — Kontrol Admin Override & Reset ke 0 (ADR-001)
+- [x] Edit langsung & hapus permanen transaksi oleh `ADMIN` (dengan hitung ulang tagihan iuran otomatis & hapus file bukti fisik)
+- [x] Hapus entri satuan & kosongkan seluruh `audit_logs` oleh `ADMIN`
+- [x] Tambah (pra-registrasi email), ubah nama/email/peran/status, & hapus akun pengguna oleh `ADMIN` dengan proteksi hapus akun sendiri dan Admin aktif terakhir
+- [x] Edit & hapus data master (akun kas, kategori, kontributor, anggota, periode/tagihan iuran, publikasi laporan, rekonsiliasi) oleh `ADMIN`
+- [x] Tab **Kontrol & Reset 0** dengan konfirmasi ganda (`RESET`) di sisi server & modal in-app (`ConfirmModal`)
+
+---
+
+## 4. Changelog & ADR (Keputusan Perubahan Kebutuhan)
+
+### ADR-001 (20 Desember 2026) — Hak Override, Hapus, & Reset 0 Khusus Admin
+- **Perubahan:** Atas permintaan eksplisit pengguna, peran `ADMIN` diberikan kewenangan penuh untuk mengedit langsung dan menghapus permanen transaksi (termasuk `APPROVED`), menghapus/mengosongkan `audit_logs`, mengelola (tambah/ubah/hapus) akun pengguna & peran, mengubah/menghapus data master, serta melakukan reset data ke `0` per cakupan (`transactions`, `dues`, `reconciliations`, `publications`, `audit_logs`, `all_financial`, `full_reset`).
+- **Dampak terhadap v0.1:** Aturan larangan edit/hapus transaksi `APPROVED` (Bagian 6.1 #7) dan immutabilitas log (Bagian 11 #10) **tetap berlaku ketat** untuk peran selain `ADMIN` (`CHAIR`, `TREASURER`, `SECRETARY`, `MEMBER`).
+- **Pengamanan Wajib:**
+  - Seluruh endpoint `/api/v1/admin/*` dilindungi `requireAuth` + `requireRole('ADMIN')` di backend.
+  - Mencegah penghapusan akun Admin yang sedang aktif digunakan (self-delete) dan mencegah penurunan peran/penonaktifan/penghapusan satu-satunya akun `ADMIN` aktif.
+  - Reset massal ke `0` dijalankan atomik dalam transaksi database dan wajib menyertakan teks konfirmasi `RESET` yang divalidasi di server.
+

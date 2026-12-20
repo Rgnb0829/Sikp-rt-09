@@ -3,24 +3,30 @@ import {
   CheckCircle2,
   Download,
   Paperclip,
+  Pencil,
   RotateCcw,
   Search,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
-import { apiDelete, apiGet, apiPost, downloadAuthorizedCsv } from '../lib/api.ts';
+import { apiDelete, apiGet, apiPatch, apiPost, downloadAuthorizedCsv } from '../lib/api.ts';
 import { auth } from '../lib/firebase.ts';
 import { formatRupiah } from '../lib/ledger.ts';
+import { ConfirmModal } from './ConfirmModal.tsx';
 import { formatDateId, formatDateTimeId, TxStatusLabel } from './StatusText.tsx';
 import {
   INCOME_SOURCE_LABELS,
+  TX_STATUS_LABELS,
   TX_TYPE_LABELS,
   type AppUser,
   type CashAccountDTO,
   type CategoryDTO,
   type ContributorDTO,
+  type IncomeSource,
   type TransactionDTO,
+  type TransactionStatus,
+  type TransactionType,
 } from '../types/sikp.ts';
 
 export type TxViewMode = 'income' | 'expenses' | 'transfers' | 'approvals' | 'history';
@@ -36,6 +42,7 @@ export function TransactionsView({
   selectedTx: TransactionDTO | null;
   onSelectTx: (tx: TransactionDTO | null) => void;
 }) {
+  const isAdmin = user.role === 'ADMIN';
   const canCreate = user.role === 'TREASURER' || user.role === 'ADMIN';
   const canApprove = user.role === 'CHAIR';
   const canReverse = user.role === 'TREASURER' || user.role === 'CHAIR';
@@ -75,6 +82,31 @@ export function TransactionsView({
   const [decisionNotes, setDecisionNotes] = useState('');
   const [reverseReason, setReverseReason] = useState('');
   const [uploading, setUploading] = useState(false);
+
+  // Admin override states
+  const [adminEditing, setAdminEditing] = useState(false);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [confirmDeleteTx, setConfirmDeleteTx] = useState<TransactionDTO | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    type: TransactionType;
+    incomeSource: IncomeSource | '';
+    status: TransactionStatus;
+    txDate: string;
+    amount: string;
+    accountId: number | '';
+    transferFromAccountId: number | '';
+    transferToAccountId: number | '';
+    categoryId: number | '';
+    contributorId: number | '';
+    description: string;
+    referenceNumber: string;
+    decisionNotes: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setAdminEditing(false);
+    setEditDraft(null);
+  }, [selectedTx?.id]);
 
   useEffect(() => {
     setStatusFilter(mode === 'approvals' ? 'PENDING' : 'ALL');
@@ -291,6 +323,75 @@ export function TransactionsView({
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal membatalkan transaksi.');
+    }
+  };
+
+  const openAdminEdit = (tx: TransactionDTO) => {
+    setEditDraft({
+      type: tx.type,
+      incomeSource: tx.incomeSource ?? '',
+      status: tx.status,
+      txDate: tx.txDate,
+      amount: tx.amount,
+      accountId: tx.accountId ?? '',
+      transferFromAccountId: tx.transferFromAccountId ?? '',
+      transferToAccountId: tx.transferToAccountId ?? '',
+      categoryId: tx.categoryId ?? '',
+      contributorId: tx.contributorId ?? '',
+      description: tx.description,
+      referenceNumber: tx.referenceNumber ?? '',
+      decisionNotes: tx.decisionNotes ?? '',
+    });
+    setAdminEditing(true);
+  };
+
+  const handleAdminSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedTx || !editDraft) return;
+    setAdminBusy(true);
+    setError(null);
+    try {
+      const updated = await apiPatch<TransactionDTO>(`/admin/transactions/${selectedTx.id}`, {
+        type: editDraft.type,
+        incomeSource: editDraft.type === 'INCOME' ? (editDraft.incomeSource || null) : null,
+        status: editDraft.status,
+        txDate: editDraft.txDate,
+        amount: editDraft.amount,
+        accountId: editDraft.type === 'TRANSFER' ? null : (editDraft.accountId === '' ? null : Number(editDraft.accountId)),
+        transferFromAccountId: editDraft.type === 'TRANSFER' ? (editDraft.transferFromAccountId === '' ? null : Number(editDraft.transferFromAccountId)) : null,
+        transferToAccountId: editDraft.type === 'TRANSFER' ? (editDraft.transferToAccountId === '' ? null : Number(editDraft.transferToAccountId)) : null,
+        categoryId: editDraft.categoryId === '' ? null : Number(editDraft.categoryId),
+        contributorId: editDraft.contributorId === '' ? null : Number(editDraft.contributorId),
+        description: editDraft.description,
+        referenceNumber: editDraft.referenceNumber || null,
+        decisionNotes: editDraft.decisionNotes || null,
+      });
+      setAdminEditing(false);
+      setEditDraft(null);
+      onSelectTx(updated);
+      setNotice(`Transaksi ${updated.txCode} berhasil diubah oleh Admin.`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah transaksi.');
+    } finally {
+      setAdminBusy(false);
+    }
+  };
+
+  const handleAdminDeleteTx = async () => {
+    if (!confirmDeleteTx) return;
+    setAdminBusy(true);
+    setError(null);
+    try {
+      await apiDelete(`/admin/transactions/${confirmDeleteTx.id}`);
+      setNotice(`Transaksi ${confirmDeleteTx.txCode} berhasil dihapus permanen.`);
+      setConfirmDeleteTx(null);
+      onSelectTx(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus permanen transaksi.');
+    } finally {
+      setAdminBusy(false);
     }
   };
 
@@ -1068,6 +1169,209 @@ export function TransactionsView({
                 </div>
               )}
 
+            {/* Admin Override Controls */}
+            {isAdmin && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-900">Kontrol Admin</h3>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => (adminEditing ? setAdminEditing(false) : openAdminEdit(selectedTx))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                      {adminEditing ? 'Batal Edit' : 'Edit'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteTx(selectedTx)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-200 rounded-md hover:bg-rose-50 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Hapus Permanen
+                    </button>
+                  </div>
+                </div>
+
+                {adminEditing && editDraft && (
+                  <form onSubmit={handleAdminSaveEdit} className="space-y-3 pt-2 border-t border-slate-200">
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Jenis</span>
+                        <select
+                          value={editDraft.type}
+                          onChange={(e) => setEditDraft({ ...editDraft, type: e.target.value as TransactionType })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          {(Object.keys(TX_TYPE_LABELS) as TransactionType[]).map((t) => (
+                            <option key={t} value={t}>
+                              {TX_TYPE_LABELS[t]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Status</span>
+                        <select
+                          value={editDraft.status}
+                          onChange={(e) => setEditDraft({ ...editDraft, status: e.target.value as TransactionStatus })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          {(Object.keys(TX_STATUS_LABELS) as TransactionStatus[]).map((s) => (
+                            <option key={s} value={s}>
+                              {TX_STATUS_LABELS[s]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Tanggal</span>
+                        <input
+                          required
+                          type="date"
+                          value={editDraft.txDate}
+                          onChange={(e) => setEditDraft({ ...editDraft, txDate: e.target.value })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        />
+                      </label>
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Nominal (IDR)</span>
+                        <input
+                          required
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={editDraft.amount}
+                          onChange={(e) => setEditDraft({ ...editDraft, amount: e.target.value })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs font-mono"
+                        />
+                      </label>
+                    </div>
+
+                    {editDraft.type === 'INCOME' && (
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Sumber Pemasukan</span>
+                        <select
+                          value={editDraft.incomeSource}
+                          onChange={(e) => setEditDraft({ ...editDraft, incomeSource: e.target.value as IncomeSource | '' })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          <option value="">—</option>
+                          {(Object.keys(INCOME_SOURCE_LABELS) as IncomeSource[]).map((s) => (
+                            <option key={s} value={s}>
+                              {INCOME_SOURCE_LABELS[s]} ({s})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    {editDraft.type === 'TRANSFER' ? (
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="block text-xs">
+                          <span className="font-medium text-slate-700">Dari Akun</span>
+                          <select
+                            value={editDraft.transferFromAccountId}
+                            onChange={(e) => setEditDraft({ ...editDraft, transferFromAccountId: e.target.value ? Number(e.target.value) : '' })}
+                            className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                          >
+                            <option value="">—</option>
+                            {accounts.map((a) => (
+                              <option key={a.id} value={a.id}>{a.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block text-xs">
+                          <span className="font-medium text-slate-700">Ke Akun</span>
+                          <select
+                            value={editDraft.transferToAccountId}
+                            onChange={(e) => setEditDraft({ ...editDraft, transferToAccountId: e.target.value ? Number(e.target.value) : '' })}
+                            className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                          >
+                            <option value="">—</option>
+                            {accounts.map((a) => (
+                              <option key={a.id} value={a.id}>{a.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    ) : (
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Akun</span>
+                        <select
+                          value={editDraft.accountId}
+                          onChange={(e) => setEditDraft({ ...editDraft, accountId: e.target.value ? Number(e.target.value) : '' })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          <option value="">—</option>
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>{a.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Kategori</span>
+                        <select
+                          value={editDraft.categoryId}
+                          onChange={(e) => setEditDraft({ ...editDraft, categoryId: e.target.value ? Number(e.target.value) : '' })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          <option value="">—</option>
+                          {categories.map((c) => (
+                            <option key={c.id} value={c.id}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs">
+                        <span className="font-medium text-slate-700">Kontributor</span>
+                        <select
+                          value={editDraft.contributorId}
+                          onChange={(e) => setEditDraft({ ...editDraft, contributorId: e.target.value ? Number(e.target.value) : '' })}
+                          className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                        >
+                          <option value="">—</option>
+                          {contributors.map((c) => (
+                            <option key={c.id} value={c.id}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <label className="block text-xs">
+                      <span className="font-medium text-slate-700">Keterangan</span>
+                      <input
+                        required
+                        value={editDraft.description}
+                        onChange={(e) => setEditDraft({ ...editDraft, description: e.target.value })}
+                        className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                      />
+                    </label>
+                    <label className="block text-xs">
+                      <span className="font-medium text-slate-700">Catatan / Alasan Perubahan</span>
+                      <input
+                        value={editDraft.decisionNotes}
+                        onChange={(e) => setEditDraft({ ...editDraft, decisionNotes: e.target.value })}
+                        placeholder="Opsional"
+                        className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-xs"
+                      />
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={adminBusy}
+                      className="w-full px-3 py-2 text-xs font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {adminBusy ? 'Menyimpan...' : 'Simpan Perubahan Admin'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
             {/* Status Timeline */}
             <div>
               <h3 className="text-xs font-semibold text-slate-900">Histori Status</h3>
@@ -1091,6 +1395,20 @@ export function TransactionsView({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={confirmDeleteTx !== null}
+        title="Hapus Permanen Transaksi"
+        description={
+          confirmDeleteTx
+            ? `Hapus permanen transaksi ${confirmDeleteTx.txCode} (${formatRupiah(confirmDeleteTx.amount)}) beserta lampiran dan histori statusnya? Jika terhubung dengan iuran, status tagihan akan dihitung ulang otomatis.`
+            : ''
+        }
+        confirmLabel="Hapus Permanen"
+        busy={adminBusy}
+        onConfirm={handleAdminDeleteTx}
+        onCancel={() => setConfirmDeleteTx(null)}
+      />
     </div>
   );
 }

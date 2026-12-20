@@ -1,16 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Plus } from 'lucide-react';
-import { apiGet, apiPost } from '../lib/api.ts';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPatch, apiPost } from '../lib/api.ts';
 import { formatRupiah } from '../lib/ledger.ts';
+import { ConfirmModal } from './ConfirmModal.tsx';
 import { formatDateId, InvoiceStatusLabel } from './StatusText.tsx';
 import type {
   AppUser,
   CashAccountDTO,
   DuesInvoiceDTO,
+  DuesInvoiceStatus,
   DuesPeriodDTO,
 } from '../types/sikp.ts';
 
 export function DuesView({ user }: { user: AppUser }) {
+  const isAdmin = user.role === 'ADMIN';
   const canWrite = user.role === 'TREASURER' || user.role === 'ADMIN';
   const [periods, setPeriods] = useState<DuesPeriodDTO[]>([]);
   const [invoices, setInvoices] = useState<DuesInvoiceDTO[]>([]);
@@ -35,6 +38,15 @@ export function DuesView({ user }: { user: AppUser }) {
   const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
   const [payNote, setPayNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const [editingPeriod, setEditingPeriod] = useState<DuesPeriodDTO | null>(null);
+  const [editingInvoice, setEditingInvoice] = useState<DuesInvoiceDTO | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   const loadAll = async () => {
     setLoading(true);
@@ -132,6 +144,65 @@ export function DuesView({ user }: { user: AppUser }) {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mencatat pembayaran.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveEditPeriod = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingPeriod) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await apiPatch(`/admin/dues/periods/${editingPeriod.id}`, {
+        name: editingPeriod.name,
+        amount: editingPeriod.amount,
+        dueDate: editingPeriod.dueDate,
+        allowPartial: editingPeriod.allowPartial,
+      });
+      setEditingPeriod(null);
+      setNotice('Periode iuran berhasil diperbarui.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah periode iuran.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveEditInvoice = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingInvoice) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await apiPatch(`/admin/dues/invoices/${editingInvoice.id}`, {
+        amountSnapshot: editingInvoice.amountSnapshot,
+        paidAmount: editingInvoice.paidAmount,
+        status: editingInvoice.status,
+        dueDate: editingInvoice.dueDate,
+      });
+      setEditingInvoice(null);
+      setNotice('Tagihan iuran berhasil diperbarui.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah tagihan.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const runConfirm = async () => {
+    if (!confirmState) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await confirmState.onConfirm();
+      setConfirmState(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus data.');
     } finally {
       setSubmitting(false);
     }
@@ -270,16 +341,53 @@ export function DuesView({ user }: { user: AppUser }) {
                 {p.paidCount ?? 0} lunas · {p.partialCount ?? 0} sebagian · {p.openCount ?? 0} belum bayar
               </p>
               {canWrite && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleGenerateInvoices(p.id);
-                  }}
-                  className="mt-3 text-xs font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
-                >
-                  Terbitkan tagihan untuk anggota aktif
-                </button>
+                <div className="mt-3 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleGenerateInvoices(p.id);
+                    }}
+                    className="text-xs font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
+                  >
+                    Terbitkan tagihan
+                  </button>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={`Edit periode ${p.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingPeriod({ ...p });
+                        }}
+                        className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Hapus periode ${p.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmState({
+                            title: 'Hapus Periode Iuran',
+                            description: `Hapus periode "${p.name}" beserta seluruh tagihan dan tautan alokasinya?`,
+                            confirmLabel: 'Hapus Periode',
+                            onConfirm: async () => {
+                              await apiDelete(`/admin/dues/periods/${p.id}`);
+                              if (selectedPeriodId === p.id) setSelectedPeriodId(null);
+                              setNotice(`Periode "${p.name}" berhasil dihapus.`);
+                            },
+                          });
+                        }}
+                        className="p-1 text-rose-600 hover:text-rose-800 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -357,20 +465,52 @@ export function DuesView({ user }: { user: AppUser }) {
                     </td>
                     {canWrite && (
                       <td className="px-6 py-3 text-right whitespace-nowrap">
-                        {inv.status !== 'PAID' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPayInvoice(inv);
-                              setPayAmount(inv.remainingAmount);
-                            }}
-                            className="text-xs font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
-                          >
-                            Catat Bayar
-                          </button>
-                        ) : (
-                          <span className="text-xs text-slate-400">Selesai</span>
-                        )}
+                        <div className="inline-flex items-center gap-2">
+                          {inv.status !== 'PAID' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPayInvoice(inv);
+                                setPayAmount(inv.remainingAmount);
+                              }}
+                              className="text-xs font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
+                            >
+                              Catat Bayar
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-400">Selesai</span>
+                          )}
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Edit tagihan ${inv.invoiceCode}`}
+                                onClick={() => setEditingInvoice({ ...inv })}
+                                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Hapus tagihan ${inv.invoiceCode}`}
+                                onClick={() =>
+                                  setConfirmState({
+                                    title: 'Hapus Tagihan',
+                                    description: `Hapus tagihan ${inv.invoiceCode} milik ${inv.memberName}?`,
+                                    confirmLabel: 'Hapus Tagihan',
+                                    onConfirm: async () => {
+                                      await apiDelete(`/admin/dues/invoices/${inv.id}`);
+                                      setNotice(`Tagihan ${inv.invoiceCode} berhasil dihapus.`);
+                                    },
+                                  })
+                                }
+                                className="p-1 text-rose-600 hover:text-rose-800 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -462,6 +602,178 @@ export function DuesView({ user }: { user: AppUser }) {
           </form>
         </div>
       )}
+
+      {editingPeriod && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditPeriod}
+            className="bg-white rounded-lg border border-slate-200 max-w-md w-full p-6 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-slate-900">
+              Edit Periode ({editingPeriod.code})
+            </h2>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Nama Periode</span>
+              <input
+                required
+                value={editingPeriod.name}
+                onChange={(e) => setEditingPeriod({ ...editingPeriod, name: e.target.value })}
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+              />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Nominal (IDR)</span>
+                <input
+                  required
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={editingPeriod.amount}
+                  onChange={(e) => setEditingPeriod({ ...editingPeriod, amount: e.target.value })}
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Jatuh Tempo</span>
+                <input
+                  required
+                  type="date"
+                  value={editingPeriod.dueDate}
+                  onChange={(e) => setEditingPeriod({ ...editingPeriod, dueDate: e.target.value })}
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={editingPeriod.allowPartial}
+                onChange={(e) =>
+                  setEditingPeriod({ ...editingPeriod, allowPartial: e.target.checked })
+                }
+                className="w-4 h-4 accent-teal-700"
+              />
+              <span className="text-slate-700">Izinkan pembayaran parsial</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingPeriod(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+              >
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditInvoice}
+            className="bg-white rounded-lg border border-slate-200 max-w-md w-full p-6 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-slate-900">
+              Edit Tagihan ({editingInvoice.invoiceCode})
+            </h2>
+            <p className="text-xs text-slate-600">{editingInvoice.memberName}</p>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Nominal Tagihan</span>
+                <input
+                  required
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={editingInvoice.amountSnapshot}
+                  onChange={(e) =>
+                    setEditingInvoice({ ...editingInvoice, amountSnapshot: e.target.value })
+                  }
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Sudah Dibayar</span>
+                <input
+                  required
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={editingInvoice.paidAmount}
+                  onChange={(e) =>
+                    setEditingInvoice({ ...editingInvoice, paidAmount: e.target.value })
+                  }
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Status</span>
+                <select
+                  value={editingInvoice.status}
+                  onChange={(e) =>
+                    setEditingInvoice({
+                      ...editingInvoice,
+                      status: e.target.value as DuesInvoiceStatus,
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm bg-white"
+                >
+                  <option value="OPEN">Belum Bayar</option>
+                  <option value="PARTIAL">Sebagian</option>
+                  <option value="PAID">Lunas</option>
+                </select>
+              </label>
+              <label className="block text-sm">
+                <span className="font-medium text-slate-700">Jatuh Tempo</span>
+                <input
+                  required
+                  type="date"
+                  value={editingInvoice.dueDate}
+                  onChange={(e) =>
+                    setEditingInvoice({ ...editingInvoice, dueDate: e.target.value })
+                  }
+                  className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingInvoice(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+              >
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={confirmState !== null}
+        title={confirmState?.title ?? ''}
+        description={confirmState?.description ?? ''}
+        confirmLabel={confirmState?.confirmLabel}
+        busy={submitting}
+        onConfirm={runConfirm}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 }

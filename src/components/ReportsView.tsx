@@ -8,9 +8,10 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from 'recharts';
-import { Download, Printer } from 'lucide-react';
-import { apiGet, apiPost, downloadAuthorizedCsv } from '../lib/api.ts';
+import { Download, Pencil, Printer, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPatch, apiPost, downloadAuthorizedCsv } from '../lib/api.ts';
 import { formatRupiah, toMinorUnits } from '../lib/ledger.ts';
+import { ConfirmModal } from './ConfirmModal.tsx';
 import { formatDateId } from './StatusText.tsx';
 import type {
   AppUser,
@@ -21,6 +22,7 @@ import type {
 } from '../types/sikp.ts';
 
 export function ReportsView({ user }: { user: AppUser }) {
+  const isAdmin = user.role === 'ADMIN';
   const canPublish = user.role === 'CHAIR' || user.role === 'ADMIN';
   const canReconcile = ['TREASURER', 'CHAIR', 'ADMIN'].includes(user.role);
 
@@ -43,6 +45,14 @@ export function ReportsView({ user }: { user: AppUser }) {
   const [recAccountId, setRecAccountId] = useState(0);
   const [recPhysical, setRecPhysical] = useState('');
   const [recNotes, setRecNotes] = useState('');
+  const [editingPub, setEditingPub] = useState<PublicationDTO | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   const loadData = async () => {
     setError(null);
@@ -104,6 +114,41 @@ export function ReportsView({ user }: { user: AppUser }) {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan rekonsiliasi.');
+    }
+  };
+
+  const handleSaveEditPub = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingPub) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiPatch(`/admin/publications/${editingPub.id}`, {
+        title: editingPub.title,
+        isPublished: editingPub.isPublished,
+      });
+      setEditingPub(null);
+      setNotice('Publikasi laporan berhasil diperbarui.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah publikasi.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runConfirm = async () => {
+    if (!confirmState) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await confirmState.onConfirm();
+      setConfirmState(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus data.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -346,7 +391,41 @@ export function ReportsView({ user }: { user: AppUser }) {
                       {p.pubCode} · {formatDateId(p.periodStart)} — {formatDateId(p.periodEnd)}
                     </p>
                   </div>
-                  <span className="text-xs font-medium text-emerald-700 shrink-0">Publik</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className={`text-xs font-medium ${p.isPublished ? 'text-emerald-700' : 'text-slate-500'}`}>
+                      {p.isPublished ? 'Publik' : 'Draf'}
+                    </span>
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`Edit publikasi ${p.pubCode}`}
+                          onClick={() => setEditingPub({ ...p })}
+                          className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Hapus publikasi ${p.pubCode}`}
+                          onClick={() =>
+                            setConfirmState({
+                              title: 'Hapus Publikasi Laporan',
+                              description: `Hapus publikasi "${p.title}" (${p.pubCode})?`,
+                              confirmLabel: 'Hapus Publikasi',
+                              onConfirm: async () => {
+                                await apiDelete(`/admin/publications/${p.id}`);
+                                setNotice(`Publikasi ${p.pubCode} berhasil dihapus.`);
+                              },
+                            })
+                          }
+                          className="p-1 text-rose-600 hover:text-rose-800 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               ))
             )}
@@ -370,13 +449,35 @@ export function ReportsView({ user }: { user: AppUser }) {
                         {formatDateId(r.reconcileDate)} · {r.checkedByName}
                       </p>
                     </div>
-                    <span
-                      className={`font-mono text-xs font-medium shrink-0 ${
-                        r.difference === '0.00' ? 'text-emerald-700' : 'text-amber-700'
-                      }`}
-                    >
-                      Selisih {formatRupiah(r.difference)}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`font-mono text-xs font-medium ${
+                          r.difference === '0.00' ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        Selisih {formatRupiah(r.difference)}
+                      </span>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          aria-label={`Hapus rekonsiliasi #${r.id}`}
+                          onClick={() =>
+                            setConfirmState({
+                              title: 'Hapus Riwayat Rekonsiliasi',
+                              description: `Hapus catatan rekonsiliasi ${r.accountName} tanggal ${formatDateId(r.reconcileDate)}?`,
+                              confirmLabel: 'Hapus',
+                              onConfirm: async () => {
+                                await apiDelete(`/admin/reconciliations/${r.id}`);
+                                setNotice('Riwayat rekonsiliasi berhasil dihapus.');
+                              },
+                            })
+                          }
+                          className="p-1 text-rose-600 hover:text-rose-800 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))
               )}
@@ -384,6 +485,63 @@ export function ReportsView({ user }: { user: AppUser }) {
           </div>
         )}
       </div>
+
+      {editingPub && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 no-print">
+          <form
+            onSubmit={handleSaveEditPub}
+            className="bg-white rounded-lg border border-slate-200 max-w-md w-full p-6 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-slate-900">
+              Edit Publikasi ({editingPub.pubCode})
+            </h2>
+            <label className="block text-sm">
+              <span className="font-medium text-slate-700">Judul Laporan</span>
+              <input
+                required
+                value={editingPub.title}
+                onChange={(e) => setEditingPub({ ...editingPub, title: e.target.value })}
+                className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={editingPub.isPublished}
+                onChange={(e) => setEditingPub({ ...editingPub, isPublished: e.target.checked })}
+                className="w-4 h-4 accent-teal-700"
+              />
+              <span className="text-slate-700">Tampilkan ke publik & anggota</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingPub(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+              >
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={confirmState !== null}
+        title={confirmState?.title ?? ''}
+        description={confirmState?.description ?? ''}
+        confirmLabel={confirmState?.confirmLabel}
+        busy={busy}
+        onConfirm={runConfirm}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 }

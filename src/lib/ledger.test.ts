@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   calculateAccountBalances,
   calculatePeriodFlow,
+  canAdminDeleteUser,
+  canAdminForceEditOrDeleteTransaction,
+  canAdminUpdateUser,
   canApproveTransaction,
   canDeleteTransactionDirectly,
   canReverseTransaction,
@@ -11,6 +14,7 @@ import {
   formatRupiah,
   maskAccountNumber,
   toMinorUnits,
+  validateAdminResetRequest,
   validateAttachmentUpload,
   validateDuesPaymentAllocation,
   validateTransferAccounts,
@@ -187,3 +191,104 @@ test('AC-13 & Data Privacy: Account masking, attachment validation, and CSV inje
   assert.equal(escapeCsvCell('=CMD|calc'), `"'=CMD|calc"`);
   assert.equal(escapeCsvCell('Iuran "Mei"'), `"Iuran ""Mei"""`);
 });
+
+test('ADR-001: Admin override, user lockout prevention, and reset-to-0 validation', () => {
+  // Force edit/delete strictly ADMIN
+  assert.equal(canAdminForceEditOrDeleteTransaction('ADMIN'), true);
+  assert.equal(canAdminForceEditOrDeleteTransaction('CHAIR'), false);
+  assert.equal(canAdminForceEditOrDeleteTransaction('TREASURER'), false);
+  assert.equal(canAdminForceEditOrDeleteTransaction('MEMBER'), false);
+
+  // User delete guards
+  assert.equal(
+    canAdminDeleteUser({ actorUserId: 1, actorRole: 'CHAIR', targetUserId: 2, targetRole: 'MEMBER', targetIsActive: true, activeAdminCount: 2 }).ok,
+    false,
+  );
+  const selfDel = canAdminDeleteUser({
+    actorUserId: 1,
+    actorRole: 'ADMIN',
+    targetUserId: 1,
+    targetRole: 'ADMIN',
+    targetIsActive: true,
+    activeAdminCount: 2,
+  });
+  assert.equal(selfDel.ok, false);
+  if (!selfDel.ok) assert.equal(selfDel.code, 'SELF_DELETE');
+
+  const lastAdminDel = canAdminDeleteUser({
+    actorUserId: 1,
+    actorRole: 'ADMIN',
+    targetUserId: 2,
+    targetRole: 'ADMIN',
+    targetIsActive: true,
+    activeAdminCount: 1,
+  });
+  assert.equal(lastAdminDel.ok, false);
+  if (!lastAdminDel.ok) assert.equal(lastAdminDel.code, 'LAST_ADMIN');
+
+  assert.equal(
+    canAdminDeleteUser({
+      actorUserId: 1,
+      actorRole: 'ADMIN',
+      targetUserId: 2,
+      targetRole: 'TREASURER',
+      targetIsActive: true,
+      activeAdminCount: 1,
+    }).ok,
+    true,
+  );
+
+  // User demote/disable guards
+  assert.equal(
+    canAdminUpdateUser({
+      actorRole: 'ADMIN',
+      currentRole: 'ADMIN',
+      currentIsActive: true,
+      nextRole: 'MEMBER',
+      nextIsActive: true,
+      activeAdminCount: 1,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    canAdminUpdateUser({
+      actorRole: 'ADMIN',
+      currentRole: 'ADMIN',
+      currentIsActive: true,
+      nextRole: 'ADMIN',
+      nextIsActive: false,
+      activeAdminCount: 1,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    canAdminUpdateUser({
+      actorRole: 'ADMIN',
+      currentRole: 'ADMIN',
+      currentIsActive: true,
+      nextRole: 'CHAIR',
+      nextIsActive: true,
+      activeAdminCount: 2,
+    }).ok,
+    true,
+  );
+
+  // Reset validation
+  assert.equal(
+    validateAdminResetRequest({ actorRole: 'TREASURER', scope: 'transactions', confirmationText: 'RESET' }).ok,
+    false,
+  );
+  assert.equal(
+    validateAdminResetRequest({ actorRole: 'ADMIN', scope: 'unknown_scope', confirmationText: 'RESET' }).ok,
+    false,
+  );
+  assert.equal(
+    validateAdminResetRequest({ actorRole: 'ADMIN', scope: 'transactions', confirmationText: 'reset' }).ok,
+    false,
+  );
+  assert.equal(
+    validateAdminResetRequest({ actorRole: 'ADMIN', scope: 'all_financial', confirmationText: 'RESET' }).ok,
+    true,
+  );
+});
+
