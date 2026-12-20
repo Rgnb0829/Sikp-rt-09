@@ -1,0 +1,6 @@
+{
+  "name": "Sistem Informasi Kas Pemuda (SIKP)",
+  "description": "Aplikasi web responsif untuk pengelolaan kas organisasi pemuda: iuran anggota, kontribusi pabrik, penjualan rosok, pengeluaran, transfer antarakun, persetujuan ketua, laporan terpublikasi, dan jejak audit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
